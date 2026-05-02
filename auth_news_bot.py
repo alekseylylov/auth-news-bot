@@ -6,7 +6,7 @@ Telegram бот для мониторинга новостей по продук
 import os
 import asyncio
 import logging
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import List, Set
 from email.utils import parsedate_to_datetime
 import re
@@ -85,6 +85,7 @@ class AuthNewsBot:
 /subscribe - Подписаться на ежедневные новости
 /unsubscribe - Отписаться от рассылки
 /news - Получить последние новости прямо сейчас
+/search - Поиск новостей за период
 /keywords - Показать отслеживаемые темы
 /status - Проверить статус подписки
 /help - Показать эту справку
@@ -446,6 +447,91 @@ class AuthNewsBot:
 
         return messages
 
+    def _filter_by_period(self, articles: List[dict], date_from: datetime, date_to: datetime) -> List[dict]:
+        """Фильтрация статей по временному периоду"""
+        filtered = []
+        for article in articles:
+            try:
+                pub = datetime.fromisoformat(article['published'].replace('Z', '+00:00'))
+                pub_naive = pub.replace(tzinfo=None)
+                if date_from <= pub_naive <= date_to:
+                    filtered.append(article)
+            except Exception:
+                filtered.append(article)
+        return filtered
+
+    async def search_by_period(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Поиск новостей за указанный период"""
+        args = context.args
+
+        if not args:
+            await update.message.reply_text(
+                "📅 *Команда /search — поиск за период:*\n\n"
+                "`/search 7` — за последние 7 дней\n"
+                "`/search 25.04.2026 02.05.2026` — за конкретный период\n\n"
+                "Максимальный период: 30 дней",
+                parse_mode='Markdown'
+            )
+            return
+
+        date_to = datetime.now()
+        date_from = None
+
+        try:
+            if len(args) == 1:
+                days = int(args[0])
+                if not 1 <= days <= 30:
+                    await update.message.reply_text("❌ Укажите период от 1 до 30 дней.")
+                    return
+                date_from = date_to - timedelta(days=days)
+            elif len(args) == 2:
+                date_from = datetime.strptime(args[0], '%d.%m.%Y')
+                date_to   = datetime.strptime(args[1], '%d.%m.%Y').replace(hour=23, minute=59, second=59)
+                if date_from > date_to:
+                    await update.message.reply_text("❌ Начальная дата должна быть раньше конечной.")
+                    return
+                if (date_to - date_from).days > 30:
+                    await update.message.reply_text("❌ Максимальный период поиска — 30 дней.")
+                    return
+            else:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text(
+                "❌ Неверный формат. Примеры:\n"
+                "`/search 7`\n"
+                "`/search 25.04.2026 02.05.2026`",
+                parse_mode='Markdown'
+            )
+            return
+
+        period_str = f"{date_from.strftime('%d.%m.%Y')} — {date_to.strftime('%d.%m.%Y')}"
+        await update.message.reply_text(f"🔍 Ищу новости за период {period_str}...")
+
+        articles = await self.fetch_news()
+        filtered = self._filter_by_period(articles, date_from, date_to)
+
+        if not filtered:
+            await update.message.reply_text(
+                f"😔 Новостей за период {period_str} не найдено.\n"
+                "Попробуйте расширить диапазон дат."
+            )
+            return
+
+        heading = f"🔎 *Поиск за период: {period_str}*"
+        messages = await self._build_digest(filtered, heading)
+
+        for msg in messages:
+            try:
+                await context.bot.send_message(
+                    chat_id=update.effective_chat.id,
+                    text=msg,
+                    parse_mode='Markdown',
+                    disable_web_page_preview=True
+                )
+                await asyncio.sleep(0.5)
+            except Exception as e:
+                logger.error(f"Error sending search results: {e}")
+
     async def send_news(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Отправка новостей по запросу"""
         chat_id = update.effective_chat.id
@@ -515,6 +601,7 @@ class AuthNewsBot:
         self.application.add_handler(CommandHandler("subscribe", self.subscribe))
         self.application.add_handler(CommandHandler("unsubscribe", self.unsubscribe))
         self.application.add_handler(CommandHandler("news", self.send_news))
+        self.application.add_handler(CommandHandler("search", self.search_by_period))
         self.application.add_handler(CommandHandler("keywords", self.show_keywords))
         self.application.add_handler(CommandHandler("status", self.check_status))
         
