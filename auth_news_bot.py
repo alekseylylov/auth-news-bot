@@ -8,7 +8,9 @@ import asyncio
 import logging
 from datetime import datetime, time
 from typing import List, Set
+from email.utils import parsedate_to_datetime
 import aiohttp
+import feedparser
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -32,6 +34,31 @@ AUTH_KEYWORDS = [
     'multi-factor authentication', 'sso', 'single sign-on',
     'identity management', 'iam', 'keycloak', 'cognito',
     '2fa', 'passkeys', 'ldap', 'active directory'
+]
+
+AUTH_KEYWORDS_RU = [
+    'аутентификация', 'авторизация', 'двухфакторная', 'многофакторная',
+    'пароль', 'биометрия', 'идентификация', 'токен', 'сертификат',
+    'единый вход', 'управление доступом', 'oauth', 'saml', 'fido',
+    'keycloak', 'active directory', 'мфа', '2фа'
+]
+
+# RSS-источники: filter=True — фильтровать по ключевым словам, False — брать все статьи
+RSS_FEEDS = [
+    # Новостные агрегаторы (с фильтрацией)
+    {'name': 'Dark Reading',        'url': 'https://www.darkreading.com/rss/all.xml',                       'filter': True,  'lang': 'en'},
+    {'name': 'Krebs on Security',   'url': 'https://krebsonsecurity.com/feed/',                             'filter': True,  'lang': 'en'},
+    {'name': 'The Hacker News',     'url': 'https://feeds.feedburner.com/TheHackersNews',                   'filter': True,  'lang': 'en'},
+    {'name': 'Bleeping Computer',   'url': 'https://www.bleepingcomputer.com/feed/',                        'filter': True,  'lang': 'en'},
+    # Блоги вендоров (без фильтрации — весь контент релевантен)
+    {'name': 'Okta Blog',           'url': 'https://www.okta.com/blog/feed/',                               'filter': False, 'lang': 'en'},
+    {'name': 'Auth0 Blog',          'url': 'https://auth0.com/blog/feed/',                                   'filter': False, 'lang': 'en'},
+    {'name': 'Microsoft Security',  'url': 'https://www.microsoft.com/en-us/security/blog/feed/',            'filter': True,  'lang': 'en'},
+    {'name': 'Duo Security',        'url': 'https://duo.com/blog/feed/rss',                                  'filter': False, 'lang': 'en'},
+    {'name': 'FIDO Alliance',       'url': 'https://fidoalliance.org/feed/',                                 'filter': False, 'lang': 'en'},
+    {'name': 'OWASP',               'url': 'https://owasp.org/feed.xml',                                    'filter': True,  'lang': 'en'},
+    # Русскоязычные
+    {'name': 'Anti-Malware.ru',     'url': 'https://www.anti-malware.ru/rss.xml',                           'filter': True,  'lang': 'ru'},
 ]
 
 
@@ -62,11 +89,16 @@ class AuthNewsBot:
 /help - Показать эту справку
 
 🔐 *Что я отслеживаю:*
-• OAuth, SAML, WebAuthn
-• Auth0, Okta, Azure AD
+• OAuth, SAML, WebAuthn, FIDO2, Passkeys
+• Auth0, Okta, Azure AD, Keycloak
 • MFA, SSO, Passwordless
-• FIDO2, Passkeys
-• И многое другое!
+
+📡 *Источники новостей:*
+• Dark Reading, Krebs on Security
+• The Hacker News, Bleeping Computer
+• Okta Blog, Auth0 Blog, Duo Security
+• Microsoft Security, FIDO Alliance, OWASP
+• Anti-Malware.ru, Reddit, Hacker News
         """
         await update.message.reply_text(
             welcome_message,
@@ -120,19 +152,76 @@ class AuthNewsBot:
     async def fetch_news(self) -> List[dict]:
         """Получение новостей из разных источников"""
         articles = []
-        
+
         # Источник 1: NewsAPI (если есть ключ)
         newsapi_key = os.getenv('NEWSAPI_KEY')
         if newsapi_key:
             articles.extend(await self._fetch_from_newsapi(newsapi_key))
-        
+
         # Источник 2: Reddit (публичный API)
         articles.extend(await self._fetch_from_reddit())
-        
+
         # Источник 3: Hacker News
         articles.extend(await self._fetch_from_hackernews())
-        
+
+        # Источник 4: RSS-ленты (все добавленные сайты)
+        articles.extend(await self._fetch_from_rss())
+
         return self._deduplicate_and_filter(articles)
+
+    def _parse_date(self, date_str: str) -> str:
+        """Парсинг дат из разных форматов в ISO"""
+        if not date_str:
+            return datetime.now().isoformat()
+        try:
+            return parsedate_to_datetime(date_str).isoformat()
+        except Exception:
+            pass
+        try:
+            return datetime.fromisoformat(date_str.replace('Z', '+00:00')).isoformat()
+        except Exception:
+            pass
+        return datetime.now().isoformat()
+
+    async def _fetch_from_rss(self) -> List[dict]:
+        """Получение новостей из RSS-лент"""
+        articles = []
+        loop = asyncio.get_event_loop()
+
+        for feed_info in RSS_FEEDS:
+            try:
+                feed = await loop.run_in_executor(None, feedparser.parse, feed_info['url'])
+                keywords = AUTH_KEYWORDS_RU if feed_info['lang'] == 'ru' else AUTH_KEYWORDS
+
+                for entry in feed.entries[:15]:
+                    title = entry.get('title', '').strip()
+                    url = entry.get('link', '')
+                    summary = entry.get('summary', '')
+                    # Убираем HTML-теги из summary
+                    import re
+                    summary = re.sub(r'<[^>]+>', '', summary)[:200]
+                    published = self._parse_date(entry.get('published', ''))
+
+                    if not title or not url:
+                        continue
+
+                    if feed_info['filter']:
+                        text = (title + ' ' + summary).lower()
+                        if not any(kw in text for kw in keywords):
+                            continue
+
+                    articles.append({
+                        'title': title,
+                        'url': url,
+                        'source': feed_info['name'],
+                        'published': published,
+                        'description': summary
+                    })
+
+            except Exception as e:
+                logger.error(f"RSS error [{feed_info['name']}]: {e}")
+
+        return articles
     
     async def _fetch_from_newsapi(self, api_key: str) -> List[dict]:
         """Получение новостей из NewsAPI"""
@@ -254,8 +343,11 @@ class AuthNewsBot:
     
     def _format_article(self, article: dict) -> str:
         """Форматирование статьи для отправки"""
-        published = datetime.fromisoformat(article['published'].replace('Z', '+00:00'))
-        time_str = published.strftime('%d.%m.%Y %H:%M')
+        try:
+            published = datetime.fromisoformat(article['published'].replace('Z', '+00:00'))
+            time_str = published.strftime('%d.%m.%Y %H:%M')
+        except Exception:
+            time_str = article.get('published', '')[:10]
         
         text = f"📰 *{article['title']}*\n\n"
         
