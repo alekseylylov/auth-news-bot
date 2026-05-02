@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""
+Telegram бот для мониторинга новостей по продуктам аутентификации
+"""
+
+import os
+import asyncio
+import logging
+from datetime import datetime, time
+from typing import List, Set
+import aiohttp
+from telegram import Update
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters
+)
+
+# Настройка логирования
+logging.basicConfig(
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# Ключевые слова для мониторинга аутентификации
+AUTH_KEYWORDS = [
+    'authentication', 'auth0', 'okta', 'azure ad', 'oauth', 'saml',
+    'webauthn', 'fido2', 'passwordless', 'biometric auth', 'mfa',
+    'multi-factor authentication', 'sso', 'single sign-on',
+    'identity management', 'iam', 'keycloak', 'cognito',
+    '2fa', 'passkeys', 'ldap', 'active directory'
+]
+
+
+class AuthNewsBot:
+    """Основной класс бота для мониторинга новостей"""
+    
+    def __init__(self, token: str):
+        self.token = token
+        self.application = Application.builder().token(token).build()
+        self.subscribers: Set[int] = set()
+        self.sent_articles: Set[str] = set()  # Для дедупликации
+        
+    async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Обработчик команды /start"""
+        user = update.effective_user
+        welcome_message = f"""
+👋 Привет, {user.first_name}!
+
+Я бот для мониторинга новостей по продуктам аутентификации.
+
+📋 *Доступные команды:*
+
+/subscribe - Подписаться на ежедневные новости
+/unsubscribe - Отписаться от рассылки
+/news - Получить последние новости прямо сейчас
+/keywords - Показать отслеживаемые темы
+/status - Проверить статус подписки
+/help - Показать эту справку
+
+🔐 *Что я отслеживаю:*
+• OAuth, SAML, WebAuthn
+• Auth0, Okta, Azure AD
+• MFA, SSO, Passwordless
+• FIDO2, Passkeys
+• И многое другое!
+        """
+        await update.message.reply_text(
+            welcome_message,
+            parse_mode='Markdown'
+        )
+    
+    async def subscribe(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Подписка на ежедневные новости"""
+        chat_id = update.effective_chat.id
+        self.subscribers.add(chat_id)
+        
+        await update.message.reply_text(
+            "✅ Вы подписались на ежедневные новости!\n\n"
+            "Рассылка будет приходить каждый день в 9:00 UTC.\n"
+            "Используйте /news для получения новостей прямо сейчас."
+        )
+        logger.info(f"User {chat_id} subscribed")
+    
+    async def unsubscribe(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Отписка от рассылки"""
+        chat_id = update.effective_chat.id
+        if chat_id in self.subscribers:
+            self.subscribers.remove(chat_id)
+            await update.message.reply_text("❌ Вы отписались от рассылки.")
+            logger.info(f"User {chat_id} unsubscribed")
+        else:
+            await update.message.reply_text("Вы и так не были подписаны.")
+    
+    async def show_keywords(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Показать отслеживаемые ключевые слова"""
+        keywords_text = "🔍 *Отслеживаемые темы:*\n\n"
+        keywords_text += "\n".join([f"• {kw}" for kw in sorted(AUTH_KEYWORDS)])
+        
+        await update.message.reply_text(keywords_text, parse_mode='Markdown')
+    
+    async def check_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Проверить статус подписки"""
+        chat_id = update.effective_chat.id
+        is_subscribed = chat_id in self.subscribers
+        
+        status = "✅ Подписка активна" if is_subscribed else "❌ Нет активной подписки"
+        total_subs = len(self.subscribers)
+        
+        await update.message.reply_text(
+            f"*Ваш статус:* {status}\n"
+            f"*Всего подписчиков:* {total_subs}\n"
+            f"*Время рассылки:* 9:00 UTC ежедневно",
+            parse_mode='Markdown'
+        )
+    
+    async def fetch_news(self) -> List[dict]:
+        """Получение новостей из разных источников"""
+        articles = []
+        
+        # Источник 1: NewsAPI (если есть ключ)
+        newsapi_key = os.getenv('NEWSAPI_KEY')
+        if newsapi_key:
+            articles.extend(await self._fetch_from_newsapi(newsapi_key))
+        
+        # Источник 2: Reddit (публичный API)
+        articles.extend(await self._fetch_from_reddit())
+        
+        # Источник 3: Hacker News
+        articles.extend(await self._fetch_from_hackernews())
+        
+        return self._deduplicate_and_filter(articles)
+    
+    async def _fetch_from_newsapi(self, api_key: str) -> List[dict]:
+        """Получение новостей из NewsAPI"""
+        articles = []
+        query = ' OR '.join([f'"{kw}"' for kw in AUTH_KEYWORDS[:10]])  # Ограничение на длину запроса
+        
+        url = 'https://newsapi.org/v2/everything'
+        params = {
+            'q': query,
+            'language': 'en',
+            'sortBy': 'publishedAt',
+            'pageSize': 20,
+            'apiKey': api_key
+        }
+        
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, params=params) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        for article in data.get('articles', []):
+                            articles.append({
+                                'title': article['title'],
+                                'url': article['url'],
+                                'source': article['source']['name'],
+                                'published': article['publishedAt'],
+                                'description': article.get('description', '')
+                            })
+        except Exception as e:
+            logger.error(f"NewsAPI error: {e}")
+        
+        return articles
+    
+    async def _fetch_from_reddit(self) -> List[dict]:
+        """Получение постов из Reddit"""
+        articles = []
+        subreddits = ['netsec', 'programming', 'technology', 'cybersecurity']
+        
+        try:
+            async with aiohttp.ClientSession() as session:
+                for subreddit in subreddits:
+                    url = f'https://www.reddit.com/r/{subreddit}/new.json'
+                    headers = {'User-Agent': 'AuthNewsBot/1.0'}
+                    
+                    async with session.get(url, headers=headers) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            for post in data['data']['children'][:10]:
+                                post_data = post['data']
+                                title = post_data['title'].lower()
+                                
+                                # Проверяем наличие ключевых слов
+                                if any(kw in title for kw in AUTH_KEYWORDS):
+                                    articles.append({
+                                        'title': post_data['title'],
+                                        'url': f"https://reddit.com{post_data['permalink']}",
+                                        'source': f"r/{subreddit}",
+                                        'published': datetime.fromtimestamp(post_data['created_utc']).isoformat(),
+                                        'description': post_data.get('selftext', '')[:200]
+                                    })
+                    
+                    await asyncio.sleep(2)  # Уважаем rate limits Reddit
+        except Exception as e:
+            logger.error(f"Reddit error: {e}")
+        
+        return articles
+    
+    async def _fetch_from_hackernews(self) -> List[dict]:
+        """Получение новостей из Hacker News"""
+        articles = []
+        
+        try:
+            async with aiohttp.ClientSession() as session:
+                # Получаем топ-100 новых историй
+                async with session.get('https://hacker-news.firebaseio.com/v0/newstories.json') as resp:
+                    if resp.status == 200:
+                        story_ids = await resp.json()
+                        
+                        # Проверяем первые 50 историй
+                        for story_id in story_ids[:50]:
+                            async with session.get(
+                                f'https://hacker-news.firebaseio.com/v0/item/{story_id}.json'
+                            ) as story_resp:
+                                if story_resp.status == 200:
+                                    story = await story_resp.json()
+                                    if story and 'title' in story:
+                                        title = story['title'].lower()
+                                        
+                                        if any(kw in title for kw in AUTH_KEYWORDS):
+                                            articles.append({
+                                                'title': story['title'],
+                                                'url': story.get('url', f"https://news.ycombinator.com/item?id={story_id}"),
+                                                'source': 'Hacker News',
+                                                'published': datetime.fromtimestamp(story['time']).isoformat(),
+                                                'description': ''
+                                            })
+        except Exception as e:
+            logger.error(f"Hacker News error: {e}")
+        
+        return articles
+    
+    def _deduplicate_and_filter(self, articles: List[dict]) -> List[dict]:
+        """Дедупликация и фильтрация новостей"""
+        seen_titles = set()
+        unique_articles = []
+        
+        for article in articles:
+            # Простая дедупликация по заголовку
+            title_key = article['title'].lower().strip()
+            
+            if title_key not in seen_titles and article['url'] not in self.sent_articles:
+                seen_titles.add(title_key)
+                unique_articles.append(article)
+        
+        # Сортируем по дате публикации (новые первыми)
+        unique_articles.sort(key=lambda x: x['published'], reverse=True)
+        
+        return unique_articles[:10]  # Топ-10 новостей
+    
+    def _format_article(self, article: dict) -> str:
+        """Форматирование статьи для отправки"""
+        published = datetime.fromisoformat(article['published'].replace('Z', '+00:00'))
+        time_str = published.strftime('%d.%m.%Y %H:%M')
+        
+        text = f"📰 *{article['title']}*\n\n"
+        
+        if article['description']:
+            text += f"{article['description'][:150]}...\n\n"
+        
+        text += f"🔗 [Читать полностью]({article['url']})\n"
+        text += f"📅 {time_str} | 📌 {article['source']}"
+        
+        return text
+    
+    async def send_news(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Отправка новостей по запросу"""
+        chat_id = update.effective_chat.id
+        await update.message.reply_text("🔍 Ищу свежие новости...")
+        
+        articles = await self.fetch_news()
+        
+        if not articles:
+            await update.message.reply_text(
+                "😔 К сожалению, новых новостей по аутентификации пока нет.\n"
+                "Попробуйте позже!"
+            )
+            return
+        
+        await update.message.reply_text(
+            f"✨ Найдено новостей: {len(articles)}\n\n"
+            "Отправляю..."
+        )
+        
+        for article in articles:
+            try:
+                formatted = self._format_article(article)
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=formatted,
+                    parse_mode='Markdown',
+                    disable_web_page_preview=False
+                )
+                self.sent_articles.add(article['url'])
+                await asyncio.sleep(1)  # Небольшая задержка между сообщениями
+            except Exception as e:
+                logger.error(f"Error sending article: {e}")
+    
+    async def daily_broadcast(self, context: ContextTypes.DEFAULT_TYPE):
+        """Ежедневная рассылка новостей"""
+        logger.info("Starting daily broadcast")
+        
+        articles = await self.fetch_news()
+        
+        if not articles:
+            logger.info("No new articles for broadcast")
+            return
+        
+        header = f"🌅 *Доброе утро!*\n\n" \
+                f"📊 Дайджест новостей по аутентификации за {datetime.now().strftime('%d.%m.%Y')}\n" \
+                f"Найдено новостей: {len(articles)}\n\n" \
+                f"{'='*30}\n\n"
+        
+        for chat_id in self.subscribers:
+            try:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=header,
+                    parse_mode='Markdown'
+                )
+                
+                for article in articles:
+                    formatted = self._format_article(article)
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text=formatted,
+                        parse_mode='Markdown',
+                        disable_web_page_preview=False
+                    )
+                    self.sent_articles.add(article['url'])
+                    await asyncio.sleep(1)
+                
+                logger.info(f"Broadcast sent to {chat_id}")
+                
+            except Exception as e:
+                logger.error(f"Error broadcasting to {chat_id}: {e}")
+        
+        logger.info("Daily broadcast completed")
+    
+    def run(self):
+        """Запуск бота"""
+        # Регистрация обработчиков команд
+        self.application.add_handler(CommandHandler("start", self.start))
+        self.application.add_handler(CommandHandler("help", self.start))
+        self.application.add_handler(CommandHandler("subscribe", self.subscribe))
+        self.application.add_handler(CommandHandler("unsubscribe", self.unsubscribe))
+        self.application.add_handler(CommandHandler("news", self.send_news))
+        self.application.add_handler(CommandHandler("keywords", self.show_keywords))
+        self.application.add_handler(CommandHandler("status", self.check_status))
+        
+        # Настройка ежедневной рассылки в 9:00 UTC
+        job_queue = self.application.job_queue
+        job_queue.run_daily(
+            self.daily_broadcast,
+            time=time(hour=9, minute=0),
+            name='daily_news'
+        )
+        
+        logger.info("Bot started")
+        self.application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+def main():
+    """Точка входа"""
+    token = os.getenv('TELEGRAM_BOT_TOKEN')
+    
+    if not token:
+        print("❌ Ошибка: Не установлена переменная окружения TELEGRAM_BOT_TOKEN")
+        print("\nИнструкция по получению токена:")
+        print("1. Откройте Telegram и найдите @BotFather")
+        print("2. Отправьте команду /newbot")
+        print("3. Следуйте инструкциям и получите токен")
+        print("4. Установите переменную: export TELEGRAM_BOT_TOKEN='ваш_токен'")
+        return
+    
+    bot = AuthNewsBot(token)
+    bot.run()
+
+
+if __name__ == '__main__':
+    main()
