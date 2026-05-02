@@ -9,8 +9,9 @@ import logging
 from datetime import datetime, time
 from typing import List, Set
 from email.utils import parsedate_to_datetime
+import re
+import xml.etree.ElementTree as ET
 import aiohttp
-import feedparser
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -183,43 +184,65 @@ class AuthNewsBot:
             pass
         return datetime.now().isoformat()
 
+    def _parse_rss_xml(self, text: str, feed_info: dict) -> List[dict]:
+        """Парсинг RSS/Atom XML без внешних зависимостей"""
+        articles = []
+        keywords = AUTH_KEYWORDS_RU if feed_info['lang'] == 'ru' else AUTH_KEYWORDS
+        try:
+            root = ET.fromstring(text)
+            ns = {'atom': 'http://www.w3.org/2005/Atom'}
+
+            # Определяем формат: RSS или Atom
+            items = root.findall('.//item') or root.findall('.//atom:entry', ns) or root.findall('.//entry')
+
+            for item in items[:15]:
+                def get(tag, alt=None):
+                    el = item.find(tag) or (item.find(f'atom:{tag}', ns) if alt else None)
+                    return (el.text or '').strip() if el is not None else ''
+
+                title = get('title')
+                url = get('link')
+                if not url:
+                    link_el = item.find('link') or item.find('atom:link', ns)
+                    if link_el is not None:
+                        url = link_el.get('href', link_el.text or '')
+                summary = re.sub(r'<[^>]+>', '', get('description') or get('summary'))[:200]
+                published = self._parse_date(get('pubDate') or get('published') or get('updated'))
+
+                if not title or not url:
+                    continue
+
+                if feed_info['filter']:
+                    if not any(kw in (title + ' ' + summary).lower() for kw in keywords):
+                        continue
+
+                articles.append({
+                    'title': title,
+                    'url': url,
+                    'source': feed_info['name'],
+                    'published': published,
+                    'description': summary
+                })
+        except Exception as e:
+            logger.error(f"XML parse error [{feed_info['name']}]: {e}")
+        return articles
+
     async def _fetch_from_rss(self) -> List[dict]:
         """Получение новостей из RSS-лент"""
         articles = []
-        loop = asyncio.get_event_loop()
+        headers = {'User-Agent': 'AuthNewsBot/1.0'}
 
-        for feed_info in RSS_FEEDS:
-            try:
-                feed = await loop.run_in_executor(None, feedparser.parse, feed_info['url'])
-                keywords = AUTH_KEYWORDS_RU if feed_info['lang'] == 'ru' else AUTH_KEYWORDS
-
-                for entry in feed.entries[:15]:
-                    title = entry.get('title', '').strip()
-                    url = entry.get('link', '')
-                    summary = entry.get('summary', '')
-                    # Убираем HTML-теги из summary
-                    import re
-                    summary = re.sub(r'<[^>]+>', '', summary)[:200]
-                    published = self._parse_date(entry.get('published', ''))
-
-                    if not title or not url:
-                        continue
-
-                    if feed_info['filter']:
-                        text = (title + ' ' + summary).lower()
-                        if not any(kw in text for kw in keywords):
-                            continue
-
-                    articles.append({
-                        'title': title,
-                        'url': url,
-                        'source': feed_info['name'],
-                        'published': published,
-                        'description': summary
-                    })
-
-            except Exception as e:
-                logger.error(f"RSS error [{feed_info['name']}]: {e}")
+        async with aiohttp.ClientSession() as session:
+            for feed_info in RSS_FEEDS:
+                try:
+                    async with session.get(feed_info['url'], headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                        if resp.status == 200:
+                            text = await resp.text()
+                            articles.extend(self._parse_rss_xml(text, feed_info))
+                        else:
+                            logger.warning(f"RSS {feed_info['name']}: HTTP {resp.status}")
+                except Exception as e:
+                    logger.error(f"RSS fetch error [{feed_info['name']}]: {e}")
 
         return articles
     
