@@ -364,96 +364,147 @@ class AuthNewsBot:
         
         return unique_articles[:10]  # Топ-10 новостей
     
-    def _format_article(self, article: dict) -> str:
-        """Форматирование статьи для отправки"""
+    async def _translate_to_russian(self, text: str, source_lang: str = 'en') -> str:
+        """Перевод текста на русский через MyMemory (бесплатно, без ключа)"""
+        if not text or source_lang == 'ru':
+            return text
         try:
-            published = datetime.fromisoformat(article['published'].replace('Z', '+00:00'))
-            time_str = published.strftime('%d.%m.%Y %H:%M')
-        except Exception:
-            time_str = article.get('published', '')[:10]
-        
-        text = f"📰 *{article['title']}*\n\n"
-        
-        if article['description']:
-            text += f"{article['description'][:150]}...\n\n"
-        
-        text += f"🔗 [Читать полностью]({article['url']})\n"
-        text += f"📅 {time_str} | 📌 {article['source']}"
-        
+            url = 'https://api.mymemory.translated.net/get'
+            params = {'q': text[:400], 'langpair': f'{source_lang}|ru'}
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        translated = data.get('responseData', {}).get('translatedText', '')
+                        if translated and translated.lower() != text.lower():
+                            return translated
+        except Exception as e:
+            logger.warning(f"Translation error: {e}")
         return text
-    
+
+    def _get_period_str(self, articles: List[dict]) -> str:
+        """Определяет период, за который найдены новости"""
+        dates = []
+        for a in articles:
+            try:
+                d = datetime.fromisoformat(a['published'].replace('Z', '+00:00'))
+                dates.append(d)
+            except Exception:
+                pass
+        if not dates:
+            return datetime.now().strftime('%d.%m.%Y')
+        oldest = min(dates).strftime('%d.%m.%Y')
+        newest = max(dates).strftime('%d.%m.%Y')
+        return oldest if oldest == newest else f"{oldest} — {newest}"
+
+    async def _build_digest(self, articles: List[dict], heading: str) -> List[str]:
+        """Формирует нумерованный дайджест, разбитый на части до 4000 символов"""
+        period = self._get_period_str(articles)
+        header = (
+            f"{heading}\n"
+            f"📅 *Период поиска:* {period}\n"
+            f"📰 *Найдено новостей:* {len(articles)}\n"
+            f"{'─' * 28}\n\n"
+        )
+
+        items = []
+        for i, article in enumerate(articles, 1):
+            desc = article.get('description', '').strip()
+            lang = 'ru' if article['source'] == 'Anti-Malware.ru' else 'en'
+            if desc:
+                desc = await self._translate_to_russian(desc[:300], lang)
+                desc = desc[:250]
+
+            try:
+                pub = datetime.fromisoformat(article['published'].replace('Z', '+00:00'))
+                date_str = pub.strftime('%d.%m.%Y')
+            except Exception:
+                date_str = article.get('published', '')[:10]
+
+            block = (
+                f"*{i}. {article['title']}*\n"
+                f"🔗 {article['url']}\n"
+                f"📌 {article['source']}  |  📅 {date_str}\n"
+            )
+            if desc:
+                block += f"📝 _{desc}_\n"
+            block += "\n"
+            items.append(block)
+            self.sent_articles.add(article['url'])
+
+        # Разбиваем на сообщения по 4000 символов
+        messages = []
+        current = header
+        for block in items:
+            if len(current) + len(block) > 4000:
+                messages.append(current)
+                current = block
+            else:
+                current += block
+        if current.strip():
+            messages.append(current)
+
+        return messages
+
     async def send_news(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         """Отправка новостей по запросу"""
         chat_id = update.effective_chat.id
-        await update.message.reply_text("🔍 Ищу свежие новости...")
-        
+        await update.message.reply_text("🔍 Ищу и перевожу свежие новости...")
+
         articles = await self.fetch_news()
-        
+
         if not articles:
             await update.message.reply_text(
-                "😔 К сожалению, новых новостей по аутентификации пока нет.\n"
-                "Попробуйте позже!"
+                "😔 Новых новостей по аутентификации пока нет.\nПопробуйте позже!"
             )
             return
-        
-        await update.message.reply_text(
-            f"✨ Найдено новостей: {len(articles)}\n\n"
-            "Отправляю..."
-        )
-        
-        for article in articles:
+
+        heading = "📊 *Дайджест новостей по аутентификации*"
+        messages = await self._build_digest(articles, heading)
+
+        for msg in messages:
             try:
-                formatted = self._format_article(article)
                 await context.bot.send_message(
                     chat_id=chat_id,
-                    text=formatted,
+                    text=msg,
                     parse_mode='Markdown',
-                    disable_web_page_preview=False
+                    disable_web_page_preview=True
                 )
-                self.sent_articles.add(article['url'])
-                await asyncio.sleep(1)  # Небольшая задержка между сообщениями
+                await asyncio.sleep(0.5)
             except Exception as e:
-                logger.error(f"Error sending article: {e}")
-    
+                logger.error(f"Error sending digest: {e}")
+
     async def daily_broadcast(self, context: ContextTypes.DEFAULT_TYPE):
         """Ежедневная рассылка новостей"""
         logger.info("Starting daily broadcast")
-        
+
         articles = await self.fetch_news()
-        
+
         if not articles:
             logger.info("No new articles for broadcast")
             return
-        
-        header = f"🌅 *Доброе утро!*\n\n" \
-                f"📊 Дайджест новостей по аутентификации за {datetime.now().strftime('%d.%m.%Y')}\n" \
-                f"Найдено новостей: {len(articles)}\n\n" \
-                f"{'='*30}\n\n"
-        
+
+        heading = (
+            f"🌅 *Доброе утро!*\n\n"
+            f"📊 *Дайджест новостей по аутентификации*\n"
+            f"🗓 {datetime.now().strftime('%d.%m.%Y')}"
+        )
+        messages = await self._build_digest(articles, heading)
+
         for chat_id in self.subscribers:
             try:
-                await context.bot.send_message(
-                    chat_id=chat_id,
-                    text=header,
-                    parse_mode='Markdown'
-                )
-                
-                for article in articles:
-                    formatted = self._format_article(article)
+                for msg in messages:
                     await context.bot.send_message(
                         chat_id=chat_id,
-                        text=formatted,
+                        text=msg,
                         parse_mode='Markdown',
-                        disable_web_page_preview=False
+                        disable_web_page_preview=True
                     )
-                    self.sent_articles.add(article['url'])
-                    await asyncio.sleep(1)
-                
+                    await asyncio.sleep(0.5)
                 logger.info(f"Broadcast sent to {chat_id}")
-                
             except Exception as e:
                 logger.error(f"Error broadcasting to {chat_id}: {e}")
-        
+
         logger.info("Daily broadcast completed")
     
     def run(self):
